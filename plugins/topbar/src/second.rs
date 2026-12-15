@@ -133,6 +133,24 @@ pub(crate) unsafe fn restore_work_areas() {
     }
 }
 
+/// A secondary monitor's work area can be reset by Explorer or a display change after we reserved its strip.
+/// The primary monitor has had a drift check all along; without this one the secondary strip stayed lost
+/// (maximized windows slid under the bar) until the next full place().
+pub(crate) unsafe fn work_area_drifted() -> bool {
+    if !enabled() {
+        return false;
+    }
+    let strip = if i18n::style::autohide() { 0 } else { height() };
+    others().into_iter().any(|m| {
+        let want = rect(work(m, strip, at_top()));
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromRect(&want, MONITOR_DEFAULTTONEAREST), &mut mi) != 0
+            && (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom)
+                != (want.left, want.top, want.right, want.bottom)
+    })
+}
+
 /// (left of the first button, button width) for `n` buttons on a bar `w` wide with `side` kept free at both ends.
 fn row(w: i32, n: i32, gap: i32, max: i32, side: i32, left: bool) -> (i32, i32) {
     let n = n.max(1);

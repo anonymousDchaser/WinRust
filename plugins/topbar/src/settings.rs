@@ -523,7 +523,13 @@ unsafe fn key(h: HWND, vk: u16) {
 }
 
 unsafe fn hit(x: i32, y: i32) -> Option<Hit> {
-    HITS.with_borrow(|v| v.iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom).map(|&(_, h)| h))
+    HITS.with_borrow(|v| {
+        let inside = |r: &RECT| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+        // 选项按钮的矩形嵌在整行矩形内：重叠时必须让 Chip 优先，否则整行会吞掉点击，选项无法设置
+        v.iter().rev().find(|(r, h)| matches!(h, Hit::Chip(..)) && inside(r))
+            .or_else(|| v.iter().rev().find(|(r, _)| inside(r)))
+            .map(|&(_, h)| h)
+    })
 }
 
 unsafe fn paint(h: HWND) {

@@ -2,6 +2,7 @@
 //! версия DirectX через D3D12 и физическое расположение через SetupAPI.
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
 use winapi::um::libloaderapi::{GetProcAddress, LoadLibraryW};
 
 fn wide(s: &str) -> Vec<u16> {
@@ -30,11 +31,39 @@ unsafe extern "system" {
     fn CreateDXGIFactory1(riid: *const Guid, out: *mut *mut c_void) -> i32;
 }
 
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn D3DKMTOpenAdapterFromLuid(p: *mut OpenFromLuid) -> i32;
-    fn D3DKMTQueryAdapterInfo(p: *mut QueryInfo) -> i32;
-    fn D3DKMTCloseAdapter(p: *mut u32) -> i32;
+// D3DKMT* 只由 gdi32.dll 导出。GNU 链接器会把它们错误绑定到 dxgi.dll 的 import 表（MSVC 不会），
+// 而 dxgi.dll 并无这些导出，导致进程启动时报 “无法定位程序输入点 D3DKMTCloseAdapter”。
+// 这里改成运行时显式从 gdi32.dll 取地址，彻底绕开链接器的库归属判断。
+type D3dkmtOpen = unsafe extern "system" fn(*mut OpenFromLuid) -> i32;
+type D3dkmtQuery = unsafe extern "system" fn(*mut QueryInfo) -> i32;
+type D3dkmtClose = unsafe extern "system" fn(*mut u32) -> i32;
+
+struct D3dkmt {
+    open: D3dkmtOpen,
+    query: D3dkmtQuery,
+    close: D3dkmtClose,
+}
+
+fn d3dkmt() -> Option<&'static D3dkmt> {
+    static API: OnceLock<Option<D3dkmt>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let gdi = LoadLibraryW(wide("gdi32.dll").as_ptr());
+        if gdi.is_null() {
+            return None;
+        }
+        let open = GetProcAddress(gdi, c"D3DKMTOpenAdapterFromLuid".as_ptr());
+        let query = GetProcAddress(gdi, c"D3DKMTQueryAdapterInfo".as_ptr());
+        let close = GetProcAddress(gdi, c"D3DKMTCloseAdapter".as_ptr());
+        if open.is_null() || query.is_null() || close.is_null() {
+            return None;
+        }
+        Some(D3dkmt {
+            open: std::mem::transmute(open),
+            query: std::mem::transmute(query),
+            close: std::mem::transmute(close),
+        })
+    })
+    .as_ref()
 }
 
 #[repr(C)]
@@ -92,17 +121,18 @@ fn directx_level(adapter: *mut c_void) -> String {
 
 /// Температура ядра GPU, °C — через D3DKMT_ADAPTER_PERFDATA (работает у NVIDIA, AMD и Intel, если драйвер её отдаёт).
 pub fn temperature(luid: (u32, i32)) -> Option<f32> {
+    let api = d3dkmt()?;
     unsafe {
         let mut open = OpenFromLuid { low: luid.0, high: luid.1, handle: 0 };
-        if D3DKMTOpenAdapterFromLuid(&mut open) != 0 {
+        if (api.open)(&mut open) != 0 {
             return None;
         }
         // D3DKMT_ADAPTER_PERFDATA: PhysicalAdapterIndex(4)+выравн.(4), 5×u64, затем FanRPM, Power, Temperature (в 0,1 °C), PowerStateOverride
         let mut perf = [0u8; 64];
         let mut q = QueryInfo { handle: open.handle, ty: 62 /*KMTQAITYPE_ADAPTERPERFDATA*/, data: perf.as_mut_ptr() as *mut c_void, size: perf.len() as u32 };
-        let ok = D3DKMTQueryAdapterInfo(&mut q) == 0;
+        let ok = (api.query)(&mut q) == 0;
         let mut h = open.handle;
-        D3DKMTCloseAdapter(&mut h);
+        (api.close)(&mut h);
         if !ok {
             return None;
         }

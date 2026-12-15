@@ -1098,7 +1098,7 @@ pub fn context_menu(x: i32) {
             // Explorer's tray icon is gone with its taskbar; this is the dialog behind it (#303)
             4 => _ = Command::new("rundll32.exe").args(["shell32.dll,Control_RunDLL", "hotplug.dll"]).spawn(),
             5 => crate::bar_settings(),
-            _ => crate::close_bar(), // quits the bar, brings the Windows taskbar back
+            _ => crate::confirm_close_bar(), // quits the bar (after a confirmation), brings the Windows taskbar back
         }
     });
 }

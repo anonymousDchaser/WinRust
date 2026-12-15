@@ -236,7 +236,12 @@ pub(crate) const OPTS: [(Opt, &str); 17] = [
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 17]> = std::sync::OnceLock::new();
 
 fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 17] {
-    OPT_VALS.get_or_init(|| OPTS.map(|(_, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0).into()))
+    // Clicking a multi-window app button shows the same window chooser as hovering (Windows 11 style).
+    // Opt::ClickPreview is on by default: only an explicit "0" in the file disables it.
+    OPT_VALS.get_or_init(|| OPTS.map(|(o, f)| {
+        let default = if matches!(o, Opt::ClickPreview) { 1 } else { 0 };
+        std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(default).into()
+    }))
 }
 
 pub(crate) fn opt(o: Opt) -> u32 {
@@ -1683,8 +1688,12 @@ fn refresh_status() {
         if !up && n % 4 == 1 && opt(Opt::NoToasts) == 0 {
             notif::poll(); // Explorer shows the pop-ups itself when it is there (#223)
         }
-        if TAPPS.with_borrow(|t| t.is_empty()) && n % 4 == 2 {
-            announce(); // no icons yet (apps started before us, or explorer restarted): ask them to register again
+        // Apps re-register their tray icons only on TaskbarCreated. Boot sends it once; an app that was still
+        // starting (message loop not ready) misses it and its icon never comes back. The old fallback retried
+        // only while the tray was completely empty, so a single early icon disabled it and late apps stayed gone.
+        // Re-broadcast a few times during the first seconds (idempotent: tray_msg updates an existing hwnd/uid/guid).
+        if n % 4 == 2 && (n < 20 || TAPPS.with_borrow(|t| t.is_empty())) {
+            announce(); // late apps (started before us, or still starting at boot): ask them to register again
         }
         if n % 3 == 0 {
             read_wifi();
@@ -1760,6 +1769,14 @@ pub(crate) unsafe fn restart_menu(x: i32) {
             MessageBoxW(BAR.load(Relaxed) as HWND, wide(t).as_ptr(), wide("WinRust").as_ptr(), MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
         }
     });
+}
+
+/// Ask before the destructive "Close the bar" menu item takes the bar down.
+pub(crate) unsafe fn confirm_close_bar() {
+    let q = t!("Закрыть панель? Вернётся обычная панель Windows.", "Close the bar? The Windows taskbar will come back.", ja: "バーを閉じますか? Windows のタスクバーに戻ります。", pt: "Fechar a barra? A barra do Windows voltará.", zh: "要关闭 WinRust 任务栏吗？将恢复 Windows 任务栏。");
+    if MessageBoxW(BAR.load(Relaxed) as HWND, wide(q).as_ptr(), wide("WinRust").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES {
+        close_bar();
+    }
 }
 
 /// "Close the bar" (#302): under rs-shell the bar came straight back, and without Explorer there was no taskbar to go back to.
@@ -3672,11 +3689,19 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     open(l)
                 }),
                 (Some(&w), false) => close_window(w), // right / middle click
-                // several windows of one app: pick which one (the same list the right-click menu opens with)
-                (Some(_), true) if wins.len() > 1 => {
+                // several windows of one app: show previews when that option is on, otherwise switch like a normal
+                // button. A left click must never open the right-click menu (#358 fallback removed) - the menu stays
+                // on right click (see WM_RBUTTONDOWN).
+                (Some(&w), true) if wins.len() > 1 => {
                     let bar = BAR.load(Relaxed) as HWND;
                     if opt(Opt::ClickPreview) == 0 || !thumbs::show_preview(h, tip_cx(&bar_layout(bar), h)) {
-                        app_menu(bar, h); // (#358)
+                        let fg = GetForegroundWindow();
+                        if wins.contains(&fg) && IsIconic(fg) == 0 {
+                            note_minimize(fg);
+                            ShowWindow(fg, SW_MINIMIZE);
+                        } else {
+                            bring(w);
+                        }
                     }
                 }
                 (Some(&w), true) => {
@@ -3859,7 +3884,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER => {
             hide_taskbar_if_shown();
-            if work_area_drifted() && may_fix_drift() { place(hwnd); }
+            if (work_area_drifted() || second::work_area_drifted()) && may_fix_drift() { place(hwnd); }
             refresh_status();
             if widgets::poll() {
                 // a mod's widget text changed (a file date check, once a second); this tick may run on another window
@@ -3963,7 +3988,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DISPLAYCHANGE => place(hwnd),
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
-            if work_area_drifted() && may_fix_drift() { place(hwnd); }
+            if (work_area_drifted() || second::work_area_drifted()) && may_fix_drift() { place(hwnd); }
         }
         WM_DESTROY => {
             let mut ab: APPBARDATA = zeroed();
