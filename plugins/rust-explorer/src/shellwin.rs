@@ -5,18 +5,8 @@
 //! Only a window that already exists when the app calls is found: when there is none, Windows starts the folder's handler and
 //! waits 20 s for a window of its own that never comes. So the always-running desktop process also registers stand-ins for
 //! the common folders (Downloads...); their `SelectItem` opens a real window on the file.
-use std::{cell::RefCell, ffi::c_void, os::windows::{ffi::OsStrExt, process::CommandExt}, path::{Path, PathBuf}, sync::Mutex};
-use windows::{
-    core::*,
-    Win32::{
-        Foundation::*,
-        System::{Com::*, Ole::*, Variant::*},
-        UI::{Controls::*, Shell::Common::ITEMIDLIST, Shell::*, WindowsAndMessaging::*},
-    },
-};
-
-/// Posted to the window when the shell wants a file selected: lp = Box<PathBuf>. The shell calls us on an RPC thread, so the UI does the work.
-pub const WM_SHELL_SELECT: u32 = WM_APP + 6;
+use std::{cell::RefCell, ffi::c_void, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, sync::Mutex};
+use windows::{core::*, Win32::{Foundation::*, System::{Com::*, Ole::*, Variant::*}, UI::{Controls::*, Shell::{Common::ITEMIDLIST, *}, WindowsAndMessaging::*}}};
 
 struct Reg { sw: IShellWindows, cookie: i32, live: bool, desktop_pidl: bool } // live: the window whose folder changes (not a stand-in)
 thread_local! { static REG: RefCell<Vec<Reg>> = const { RefCell::new(Vec::new()) }; }
@@ -27,6 +17,14 @@ fn url(dir: &str) -> String { format!("file:///{}", cur(dir).replace('\\', "/"))
 /// The folder an entry stands for: its own, or (empty) the one the live window shows now.
 fn cur(dir: &str) -> String { if dir.is_empty() { DIR.lock().unwrap().clone() } else { dir.to_string() } }
 fn wide(s: &std::ffi::OsStr) -> Vec<u16> { s.encode_wide().chain([0]).collect() }
+
+pub(crate) fn norm_dir_key(s: &str) -> String {
+    let low = s.replace('/', "\\").to_ascii_lowercase();
+    let trimmed = low.trim_end_matches('\\');
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' { format!("{trimmed}\\") }
+    else if trimmed.is_empty() && !low.is_empty() { "\\".into() }
+    else { trimmed.to_string() }
+}
 
 fn pidl_variant(dir: &Path, desktop_pidl: bool) -> Option<VARIANT> {
     unsafe {
@@ -50,7 +48,7 @@ fn pidl_variant(dir: &Path, desktop_pidl: bool) -> Option<VARIANT> {
     }
 }
 
-fn add(hwnd: isize, dir: &Path, resident: bool, desktop_pidl: bool) -> Result<()> {
+pub(super) fn add(hwnd: isize, dir: &Path, resident: bool, desktop_pidl: bool) -> Result<()> {
     unsafe {
         let location = pidl_variant(dir, desktop_pidl).ok_or(E_INVALIDARG)?;
         let sw: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL)?;
@@ -65,13 +63,20 @@ fn add(hwnd: isize, dir: &Path, resident: bool, desktop_pidl: bool) -> Result<()
     Ok(())
 }
 
-/// Registers the window (call once, after the folder is shown, on the UI thread).
-pub fn register(hwnd: isize) {
-    let dir = DIR.lock().unwrap().clone();
-    // Keep the canonical ID for other shell callers, and the desktop-parsed ID for Chromium.
-    for desktop_pidl in [false, true] {
-        let _ = add(hwnd, Path::new(&dir), false, desktop_pidl);
+/// `IShellWindows::OnNavigate` updates a window's PIDL without firing `WindowRegistered`, which
+/// `SHOpenFolderAndSelectItems` waits on after starting the handler. Pulse it once all PIDLs are set.
+fn pulse_registered(hwnd: isize) {
+    if hwnd == 0 { return; }
+    unsafe {
+        let Ok(sw) = CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) else { return };
+        if let Ok(cookie) = sw.Register(None::<&IDispatch>, hwnd as i32, SWC_BROWSER) { let _ = sw.Revoke(cookie); }
     }
+}
+
+/// Registers both PIDL spellings for a single-window handoff stand-in and pulses `WindowRegistered`.
+pub(super) fn register_transient(hwnd: isize, dir: &Path) {
+    let any = [false, true].into_iter().fold(false, |ok, desk| ok | add(hwnd, dir, true, desk).is_ok());
+    if any { pulse_registered(hwnd); }
 }
 
 /// The always-running desktop process: stand-ins for `dirs`, so "Show in folder" there opens a window on the file.
@@ -79,37 +84,85 @@ pub fn register_resident(dirs: &[PathBuf]) {
     // the shell may bring this window to the front; a hidden one on its own keeps the desktop where it is
     let h = unsafe { CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, None, None) };
     if let Ok(h) = h {
+        let mut any = false;
         for dir in dirs {
-            for desktop_pidl in [false, true] {
-                let _ = add(h.0 as isize, dir, true, desktop_pidl);
-            }
+            for desktop_pidl in [false, true] { any |= add(h.0 as isize, dir, true, desktop_pidl).is_ok(); }
         }
+        if any { pulse_registered(h.0 as isize); }
     }
 }
 
-/// The window now shows `dir`: the shell matches later requests against it.
-pub fn navigated(dir: &Path) {
-    *DIR.lock().unwrap() = dir.to_string_lossy().into_owned();
-    REG.with_borrow(|rs| {
-        for r in rs.iter().filter(|r| r.live) {
-            if let Some(location) = pidl_variant(dir, r.desktop_pidl) {
-                unsafe { let _ = r.sw.OnNavigate(r.cookie, &location); }
-            }
-        }
-    });
+/// Keep the live browser's path current even on partial success, pulse `WindowRegistered` after all
+/// PIDL variants have been written via `OnNavigate`, and memoize only a complete pair.
+fn publish_both(dir: &Path, publish: impl FnMut(bool) -> bool, notify: impl FnOnce()) -> bool {
+    let prev = std::mem::replace(&mut *DIR.lock().unwrap(), dir.to_string_lossy().into_owned());
+    let published = [false, true].map(publish); // canonical PIDL and Chromium's desktop-parsed PIDL
+    if published == [false, false] { *DIR.lock().unwrap() = prev; }
+    else { notify(); }
+    published == [true, true]
 }
 
-pub fn revoke() {
+pub fn navigated(hwnd: isize, dir: &Path) -> bool {
+    if crate::desk() || hwnd == 0 { return false; }
+    publish_both(dir, |desktop_pidl| {
+        // Take just this live registration out while calling COM. Leave resident stand-ins alone.
+        let live = REG.with_borrow_mut(|rs| rs.iter().position(|r| r.live && r.desktop_pidl == desktop_pidl).map(|i| rs.swap_remove(i)));
+        let Some(r) = live else { return add(hwnd, dir, false, desktop_pidl).is_ok() };
+        if let Some(loc) = pidl_variant(dir, desktop_pidl) && unsafe { r.sw.OnNavigate(r.cookie, &loc) }.is_ok() {
+            REG.with_borrow_mut(|rs| rs.push(r));
+            true
+        } else {
+            unsafe { let _ = r.sw.Revoke(r.cookie); } // a retry will register this variant afresh
+            false
+        }
+    }, || pulse_registered(hwnd))
+}
+
+pub(super) fn revoke() {
     for r in REG.take() { unsafe { let _ = r.sw.Revoke(r.cookie); } }
 }
 
-#[implement(IWebBrowser2)]
+#[implement(IWebBrowser2, IServiceProvider)]
 struct Browser { hwnd: isize, dir: String, resident: bool }
+impl IServiceProvider_Impl for Browser_Impl {
+    fn QueryService(&self, _svc: *const GUID, riid: *const GUID, out: *mut *mut c_void) -> Result<()> {
+        if unsafe { *riid == IShellBrowser::IID } {
+            let sb: IShellBrowser = ShellBrowser { hwnd: self.hwnd, dir: self.dir.clone(), resident: self.resident }.into();
+            return unsafe { sb.query(&*riid, out).ok() };
+        }
+        let v: IShellView = View { hwnd: self.hwnd, dir: self.dir.clone(), resident: self.resident }.into();
+        unsafe { v.query(&*riid, out).ok() }
+    }
+}
 impl IDispatch_Impl for Browser_Impl {
     fn GetTypeInfoCount(&self) -> Result<u32> { Ok(0) }
     fn GetTypeInfo(&self, _: u32, _: u32) -> Result<ITypeInfo> { nope() }
     fn GetIDsOfNames(&self, _: *const GUID, _: *const PCWSTR, _: u32, _: u32, _: *mut i32) -> Result<()> { nope() }
     fn Invoke(&self, _: i32, _: *const GUID, _: u32, _: DISPATCH_FLAGS, _: *const DISPPARAMS, _: *mut VARIANT, _: *mut EXCEPINFO, _: *mut u32) -> Result<()> { nope() }
+}
+
+#[implement(IShellBrowser)]
+struct ShellBrowser { hwnd: isize, dir: String, resident: bool }
+impl IOleWindow_Impl for ShellBrowser_Impl {
+    fn GetWindow(&self) -> Result<HWND> { Ok(HWND(self.hwnd as *mut c_void)) }
+    fn ContextSensitiveHelp(&self, _: BOOL) -> Result<()> { Ok(()) }
+}
+impl IShellBrowser_Impl for ShellBrowser_Impl {
+    fn InsertMenusSB(&self, _: HMENU, _: *mut OLEMENUGROUPWIDTHS) -> Result<()> { nope() }
+    fn SetMenuSB(&self, _: HMENU, _: isize, _: HWND) -> Result<()> { Ok(()) }
+    fn RemoveMenusSB(&self, _: HMENU) -> Result<()> { Ok(()) }
+    fn SetStatusTextSB(&self, _: &PCWSTR) -> Result<()> { Ok(()) }
+    fn EnableModelessSB(&self, _: BOOL) -> Result<()> { Ok(()) }
+    fn TranslateAcceleratorSB(&self, _: *const MSG, _: u16) -> Result<()> { nope() }
+    fn BrowseObject(&self, _: *const ITEMIDLIST, _: u32) -> Result<()> { nope() }
+    fn GetViewStateStream(&self, _: u32) -> Result<IStream> { nope() }
+    fn GetControlWindow(&self, _: u32) -> Result<HWND> { nope() }
+    fn SendControlMsg(&self, _: u32, _: u32, _: WPARAM, _: LPARAM, _: *mut LRESULT) -> Result<()> { nope() }
+    fn QueryActiveShellView(&self) -> Result<IShellView> {
+        Ok(View { hwnd: self.hwnd, dir: self.dir.clone(), resident: self.resident }.into())
+    }
+    fn OnViewWindowActive(&self, _: Ref<'_, IShellView>) -> Result<()> { Ok(()) }
+    fn SetToolbarItems(&self, _: *const TBBUTTON, _: u32, _: u32) -> Result<()> { Ok(()) }
 }
 
 /// What `Document` returns: only the folder-view service is answered.
@@ -146,14 +199,9 @@ impl IShellView_Impl for View_Impl {
     fn AddPropertySheetPages(&self, _: u32, _: LPFNSVADDPROPSHEETPAGE, _: LPARAM) -> Result<()> { nope() }
     fn SaveViewState(&self) -> Result<()> { Ok(()) }
     fn SelectItem(&self, pidl: *const ITEMIDLIST, _flags: u32) -> Result<()> {
-       
         let path = item_path(pidl, &cur(&self.dir)).ok_or(E_FAIL)?;
-        if self.resident {
-            let exe = std::env::current_exe().map_err(|_| E_FAIL)?;
-            std::process::Command::new(exe).raw_arg(format!("/select,\"{}\"", path.display())).spawn().map_err(|_| E_FAIL)?;
-        } else {
-            unsafe { PostMessageW(Some(HWND(self.hwnd as *mut c_void)), WM_SHELL_SELECT, WPARAM(0), LPARAM(Box::into_raw(Box::new(path)) as isize))? };
-        }
+        if self.resident { crate::startup::on_resident_select(&path, &cur(&self.dir))?; }
+        else { crate::wm::SHELL_SELECT.post(self.hwnd, path).map_err(|_| E_FAIL)?; }
         Ok(())
     }
     fn GetItemObject(&self, _: &_SVGIO, _: *const GUID, _: *mut *mut c_void) -> Result<()> { nope() }
@@ -167,6 +215,12 @@ fn item_path(pidl: *const ITEMIDLIST, dir: &str) -> Option<PathBuf> {
         CoTaskMemFree(Some(s.0 as *const c_void));
         r.map(PathBuf::from)
     };
+    let dir_key = norm_dir_key(dir);
+    if let Some(abs) = name(pidl)
+        && abs.parent().is_some_and(|d| norm_dir_key(&d.to_string_lossy()) == dir_key)
+    {
+        return Some(abs);
+    }
     let w = wide(std::ffi::OsStr::new(dir));
     let joined = unsafe {
         let mut base = std::ptr::null_mut();
@@ -178,7 +232,9 @@ fn item_path(pidl: *const ITEMIDLIST, dir: &str) -> Option<PathBuf> {
             p
         })
     };
-    joined.filter(|p| p.parent().is_some_and(|d| d.as_os_str().eq_ignore_ascii_case(dir))).or_else(|| name(pidl))
+    joined
+        .filter(|p| p.parent().is_some_and(|d| norm_dir_key(&d.to_string_lossy()) == dir_key) || p.exists())
+        .or_else(|| name(pidl))
 }
 
 // the rest of the browser interface: nothing to offer
@@ -194,61 +250,92 @@ impl IWebBrowser_Impl for Browser_Impl {
     fn Application(&self) -> Result<windows::Win32::System::Com::IDispatch> { nope() }
     fn Parent(&self) -> Result<windows::Win32::System::Com::IDispatch> { nope() }
     fn Container(&self) -> Result<windows::Win32::System::Com::IDispatch> { nope() }
-    fn Document(&self) -> Result<windows::Win32::System::Com::IDispatch> { Ok(Doc { hwnd: self.hwnd, dir: self.dir.clone(), resident: self.resident }.into()) }
-    fn TopLevelContainer(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
-    fn Type(&self) -> Result<BSTR> { nope() }
-    fn Left(&self) -> Result<i32> { nope() }
-    fn SetLeft(&self, _left: i32) -> Result<()> { nope() }
-    fn Top(&self) -> Result<i32> { nope() }
-    fn SetTop(&self, _top: i32) -> Result<()> { nope() }
-    fn Width(&self) -> Result<i32> { nope() }
-    fn SetWidth(&self, _width: i32) -> Result<()> { nope() }
-    fn Height(&self) -> Result<i32> { nope() }
-    fn SetHeight(&self, _height: i32) -> Result<()> { nope() }
+    fn Document(&self) -> Result<IDispatch> { Ok(Doc { hwnd: self.hwnd, dir: self.dir.clone(), resident: self.resident }.into()) }
+    fn TopLevelContainer(&self) -> Result<VARIANT_BOOL> { nope() } fn Type(&self) -> Result<BSTR> { nope() }
+    fn Left(&self) -> Result<i32> { nope() } fn SetLeft(&self, _: i32) -> Result<()> { nope() }
+    fn Top(&self) -> Result<i32> { nope() } fn SetTop(&self, _: i32) -> Result<()> { nope() }
+    fn Width(&self) -> Result<i32> { nope() } fn SetWidth(&self, _: i32) -> Result<()> { nope() }
+    fn Height(&self) -> Result<i32> { nope() } fn SetHeight(&self, _: i32) -> Result<()> { nope() }
     fn LocationName(&self) -> Result<BSTR> { Ok(BSTR::from(url(&self.dir))) }
     fn LocationURL(&self) -> Result<BSTR> { Ok(BSTR::from(url(&self.dir))) }
-    fn Busy(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
+    fn Busy(&self) -> Result<VARIANT_BOOL> { nope() }
 }
 impl IWebBrowserApp_Impl for Browser_Impl {
-    fn Quit(&self) -> Result<()> { nope() }
-    fn ClientToWindow(&self, _pcx: *mut i32, _pcy: *mut i32) -> Result<()> { nope() }
-    fn PutProperty(&self, _property: &BSTR, _vtvalue: &windows::Win32::System::Variant::VARIANT) -> Result<()> { nope() }
-    fn GetProperty(&self, _property: &BSTR) -> Result<windows::Win32::System::Variant::VARIANT> { nope() }
-    fn Name(&self) -> Result<BSTR> { nope() }
-    fn HWND(&self) -> Result<windows::Win32::Foundation::SHANDLE_PTR> { Ok(SHANDLE_PTR(self.hwnd)) }
-    fn FullName(&self) -> Result<BSTR> { nope() }
-    fn Path(&self) -> Result<BSTR> { nope() }
-    fn Visible(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { Ok(VARIANT_TRUE) }
-    fn SetVisible(&self, _value: windows::Win32::Foundation::VARIANT_BOOL) -> Result<()> { nope() }
-    fn StatusBar(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
-    fn SetStatusBar(&self, _value: windows::Win32::Foundation::VARIANT_BOOL) -> Result<()> { nope() }
-    fn StatusText(&self) -> Result<BSTR> { nope() }
-    fn SetStatusText(&self, _statustext: &BSTR) -> Result<()> { nope() }
-    fn ToolBar(&self) -> Result<i32> { nope() }
-    fn SetToolBar(&self, _value: i32) -> Result<()> { nope() }
-    fn MenuBar(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
-    fn SetMenuBar(&self, _value: windows::Win32::Foundation::VARIANT_BOOL) -> Result<()> { nope() }
-    fn FullScreen(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
-    fn SetFullScreen(&self, _bfullscreen: windows::Win32::Foundation::VARIANT_BOOL) -> Result<()> { nope() }
+    fn Quit(&self) -> Result<()> { nope() } fn ClientToWindow(&self, _: *mut i32, _: *mut i32) -> Result<()> { nope() }
+    fn PutProperty(&self, _: &BSTR, _: &VARIANT) -> Result<()> { nope() } fn GetProperty(&self, _: &BSTR) -> Result<VARIANT> { nope() }
+    fn Name(&self) -> Result<BSTR> { nope() } fn HWND(&self) -> Result<SHANDLE_PTR> { Ok(SHANDLE_PTR(self.hwnd)) }
+    fn FullName(&self) -> Result<BSTR> { nope() } fn Path(&self) -> Result<BSTR> { nope() }
+    fn Visible(&self) -> Result<VARIANT_BOOL> { Ok(VARIANT_TRUE) } fn SetVisible(&self, _: VARIANT_BOOL) -> Result<()> { nope() }
+    fn StatusBar(&self) -> Result<VARIANT_BOOL> { nope() } fn SetStatusBar(&self, _: VARIANT_BOOL) -> Result<()> { nope() }
+    fn StatusText(&self) -> Result<BSTR> { nope() } fn SetStatusText(&self, _: &BSTR) -> Result<()> { nope() }
+    fn ToolBar(&self) -> Result<i32> { nope() } fn SetToolBar(&self, _: i32) -> Result<()> { nope() }
+    fn MenuBar(&self) -> Result<VARIANT_BOOL> { nope() } fn SetMenuBar(&self, _: VARIANT_BOOL) -> Result<()> { nope() }
+    fn FullScreen(&self) -> Result<VARIANT_BOOL> { nope() } fn SetFullScreen(&self, _: VARIANT_BOOL) -> Result<()> { nope() }
 }
 impl IWebBrowser2_Impl for Browser_Impl {
-    fn Navigate2(&self, _url: *const windows::Win32::System::Variant::VARIANT, _flags: *const windows::Win32::System::Variant::VARIANT, _targetframename: *const windows::Win32::System::Variant::VARIANT, _postdata: *const windows::Win32::System::Variant::VARIANT, _headers: *const windows::Win32::System::Variant::VARIANT) -> Result<()> { nope() }
-    fn QueryStatusWB(&self, _cmdid: windows::Win32::System::Ole::OLECMDID) -> Result<windows::Win32::System::Ole::OLECMDF> { nope() }
-    fn ExecWB(&self, _cmdid: windows::Win32::System::Ole::OLECMDID, _cmdexecopt: windows::Win32::System::Ole::OLECMDEXECOPT, _pvain: *const windows::Win32::System::Variant::VARIANT, _pvaout: *mut windows::Win32::System::Variant::VARIANT) -> Result<()> { nope() }
-    fn ShowBrowserBar(&self, _pvaclsid: *const windows::Win32::System::Variant::VARIANT, _pvarshow: *const windows::Win32::System::Variant::VARIANT, _pvarsize: *const windows::Win32::System::Variant::VARIANT) -> Result<()> { nope() }
-    fn ReadyState(&self) -> Result<windows::Win32::System::Ole::READYSTATE> { nope() }
-    fn Offline(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
-    fn SetOffline(&self, _boffline: windows::Win32::Foundation::VARIANT_BOOL) -> Result<()> { nope() }
-    fn Silent(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
-    fn SetSilent(&self, _bsilent: windows::Win32::Foundation::VARIANT_BOOL) -> Result<()> { nope() }
-    fn RegisterAsBrowser(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
-    fn SetRegisterAsBrowser(&self, _bregister: windows::Win32::Foundation::VARIANT_BOOL) -> Result<()> { nope() }
-    fn RegisterAsDropTarget(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
-    fn SetRegisterAsDropTarget(&self, _bregister: windows::Win32::Foundation::VARIANT_BOOL) -> Result<()> { nope() }
-    fn TheaterMode(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
-    fn SetTheaterMode(&self, _bregister: windows::Win32::Foundation::VARIANT_BOOL) -> Result<()> { nope() }
-    fn AddressBar(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
-    fn SetAddressBar(&self, _value: windows::Win32::Foundation::VARIANT_BOOL) -> Result<()> { nope() }
-    fn Resizable(&self) -> Result<windows::Win32::Foundation::VARIANT_BOOL> { nope() }
-    fn SetResizable(&self, _value: windows::Win32::Foundation::VARIANT_BOOL) -> Result<()> { nope() }
+    fn Navigate2(&self, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT) -> Result<()> { nope() }
+    fn QueryStatusWB(&self, _: OLECMDID) -> Result<OLECMDF> { nope() }
+    fn ExecWB(&self, _: OLECMDID, _: OLECMDEXECOPT, _: *const VARIANT, _: *mut VARIANT) -> Result<()> { nope() }
+    fn ShowBrowserBar(&self, _: *const VARIANT, _: *const VARIANT, _: *const VARIANT) -> Result<()> { nope() }
+    fn ReadyState(&self) -> Result<READYSTATE> { nope() }
+    fn Offline(&self) -> Result<VARIANT_BOOL> { nope() } fn SetOffline(&self, _: VARIANT_BOOL) -> Result<()> { nope() }
+    fn Silent(&self) -> Result<VARIANT_BOOL> { nope() } fn SetSilent(&self, _: VARIANT_BOOL) -> Result<()> { nope() }
+    fn RegisterAsBrowser(&self) -> Result<VARIANT_BOOL> { nope() } fn SetRegisterAsBrowser(&self, _: VARIANT_BOOL) -> Result<()> { nope() }
+    fn RegisterAsDropTarget(&self) -> Result<VARIANT_BOOL> { nope() } fn SetRegisterAsDropTarget(&self, _: VARIANT_BOOL) -> Result<()> { nope() }
+    fn TheaterMode(&self) -> Result<VARIANT_BOOL> { nope() } fn SetTheaterMode(&self, _: VARIANT_BOOL) -> Result<()> { nope() }
+    fn AddressBar(&self) -> Result<VARIANT_BOOL> { nope() } fn SetAddressBar(&self, _: VARIANT_BOOL) -> Result<()> { nope() }
+    fn Resizable(&self) -> Result<VARIANT_BOOL> { nope() } fn SetResizable(&self, _: VARIANT_BOOL) -> Result<()> { nope() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::norm_dir_key;
+
+    #[test]
+    fn dir_keys_ignore_trailing_slashes_except_drive_root() {
+        assert_eq!(norm_dir_key(r"C:\"), r"c:\");
+        assert_eq!(norm_dir_key(r"c:/"), r"c:\");
+        assert_eq!(norm_dir_key(r"D:\Games\"), r"d:\games");
+        assert_eq!(norm_dir_key(r"d:/games"), r"d:\games");
+    }
+
+    #[test]
+    fn partial_navigation_keeps_the_live_path_and_notifies_after_both_pidls() {
+        let _lock = crate::wm::LISTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = super::DIR.lock().unwrap().clone();
+        let dir = std::path::Path::new(r"C:\Current");
+        for missing in [false, true] {
+            *super::DIR.lock().unwrap() = r"C:\Old".into();
+            let events = std::cell::RefCell::new(Vec::new());
+            assert!(!super::publish_both(
+                dir,
+                |desktop| { events.borrow_mut().push(if desktop { "desk" } else { "canon" }); desktop != missing },
+                || events.borrow_mut().push("notify"),
+            ));
+            assert_eq!(*events.borrow(), ["canon", "desk", "notify"]);
+            assert_eq!(super::cur(""), r"C:\Current");
+            let retry = std::cell::RefCell::new(Vec::new());
+            assert!(super::publish_both(
+                dir,
+                |desktop| { retry.borrow_mut().push(if desktop { "desk" } else { "canon" }); true },
+                || retry.borrow_mut().push("notify"),
+            ), "both variants are ready on retry");
+            assert_eq!(*retry.borrow(), ["canon", "desk", "notify"]);
+        }
+        *super::DIR.lock().unwrap() = prev;
+    }
+
+    #[test]
+    fn failed_navigation_restores_previous_registered_dir_without_notifying() {
+        let _lock = crate::wm::LISTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = super::DIR.lock().unwrap().clone();
+        *super::DIR.lock().unwrap() = r"C:\Registered".into();
+        let target = std::path::Path::new(r"C:\FailedTarget");
+        let mut notified = false;
+        assert!(!super::navigated(0, target));
+        assert!(!super::publish_both(target, |_| false, || notified = true));
+        assert!(!notified);
+        assert_eq!(super::DIR.lock().unwrap().as_str(), r"C:\Registered");
+        *super::DIR.lock().unwrap() = prev;
+    }
 }

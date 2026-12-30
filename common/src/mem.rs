@@ -42,7 +42,8 @@ pub struct Lists {
     pub standby: u64,
 }
 
-fn enable_privilege(name: &str) -> bool {
+/// Turns on a privilege this process already holds; false when it does not hold it.
+pub fn enable_privilege(name: &str) -> bool {
     unsafe {
         let mut tok: HANDLE = std::ptr::null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut tok) == 0 {
@@ -95,7 +96,7 @@ pub fn should_purge(l: Lists, total: u64) -> bool {
 
 /// The switch file of the auto purge (rtaskmgr's Speed page writes it, topbar's thread acts on it).
 pub fn auto_file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join(r"WinRust\autopurge.txt"))
+    Some(PathBuf::from(crate::launch::program_data_dir()).join(r"WinRust\autopurge.txt"))
 }
 
 pub fn auto_on() -> bool {
@@ -128,7 +129,7 @@ mod tests {
         assert!(should_purge(Lists { free: 100 << 20, standby: 4 * gb }, 16 * gb));
         assert!(!should_purge(Lists { free: 2 * gb, standby: 4 * gb }, 16 * gb), "enough free memory");
         assert!(!should_purge(Lists { free: 100 << 20, standby: 500 << 20 }, 16 * gb), "nothing worth dropping");
-        assert!(should_purge(Lists { free: 1 * gb, standby: 8 * gb }, 64 * gb), "5% of 64 GB is 3.2 GB");
+        assert!(should_purge(Lists { free: gb, standby: 8 * gb }, 64 * gb), "5% of 64 GB is 3.2 GB");
     }
 
     #[test]
