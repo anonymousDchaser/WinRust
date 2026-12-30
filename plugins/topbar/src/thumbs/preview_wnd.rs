@@ -47,6 +47,9 @@ pub(crate) unsafe fn show_preview_pinned(btn: i32, cx: i32) -> bool {
 }
 
 unsafe fn show_preview_inner(btn: i32, cx: i32, pinned: bool, wins: Vec<HWND>, per: Vec<i32>) -> bool {
+    // 经典合并模式下调用方传入空的 per（所有卡片都属于同一个 btn）；zip 会把 wins 全部截断为空，
+    // 导致悬停预览和左键预览全部失效并回退到右键菜单。按 btn 补齐后再配对。
+    let per = if per.len() == wins.len() { per } else { vec![btn; wins.len()] };
     // every card must stay mapped to its own button while dead windows drop and the seen order re-sorts them
     let mut pairs: Vec<(HWND, i32)> = wins.into_iter().zip(per).collect();
     pairs.retain(|(w, _)| IsWindow(*w) != 0);
